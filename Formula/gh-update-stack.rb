@@ -3,8 +3,8 @@ class GhUpdateStack < Formula
   homepage "https://github.com/i-kucher/gh-update-stack"
   url "https://github.com/i-kucher/gh-update-stack.git",
       using:    :git,
-      tag:      "v0.2.0",
-      revision: "9fb4c6227291246ef41da16d792bf5662e743af9"
+      tag:      "v0.2.1",
+      revision: "3b53e3dc460d6f2f00c9c85f728e3e08a8683334"
   head "https://github.com/i-kucher/gh-update-stack.git", branch: "main"
 
   depends_on "bash"
