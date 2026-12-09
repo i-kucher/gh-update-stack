@@ -1,8 +1,8 @@
 class GhUpdateStack < Formula
   desc "Update every PR in a GitHub stack with its base branch"
   homepage "https://github.com/i-kucher/gh-update-stack"
-  url "https://github.com/i-kucher/gh-update-stack/archive/refs/tags/v0.3.0.tar.gz"
-  sha256 "c2feb697b9e3e06da09432c93c593dc1f4b6d48c2064a4e8da1388605b0dad15"
+  url "https://github.com/i-kucher/gh-update-stack/archive/refs/tags/v0.3.1.tar.gz"
+  sha256 "4b0c139cea1d917e5b0916d5afdfbb3192c6169bc50b14f7f75ba13906d0c8c9"
   head "https://github.com/i-kucher/gh-update-stack.git", branch: "main"
 
   depends_on "bash"
