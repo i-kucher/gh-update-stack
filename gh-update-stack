@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Update every PR in a stack with its base branch, bottom to top, using
+`gh pr update-branch`.
+
+Usage:
+  gh-update-stack [flags] <target>
+
+Target:
+  <pr-number> | <pr-url>        update the stack up to and including this PR
+  <stack-number> | <stack-url>  update every open PR in the stack
+                                (https://github.com/OWNER/REPO/stack/N)
+
+The chain is built by following each PR's base branch down to the default
+branch, or to the first base that has no open PR. A stack target starts the
+walk from its topmost open PR.
+
+Flags:
+  -y, --yes          do not ask for confirmation
+  -R, --repo O/R     repository (default: current dir, or taken from the URL)
+  -h, --help         show this help
+
+Each update merges the base into the PR branch, then waits until the branch
+is no longer behind its base, so the next PR merges the updated branch.
+Stops at the first failed update (e.g. a conflict). Every update pushes to
+the PR branch and triggers CI.
+EOF
+}
+
+
+die() { echo "error: $*" >&2; exit 1; }
+
+target=""
+yes=false
+while (($#)); do
+  case $1 in
+    -y|--yes) yes=true ;;
+    -R|--repo) export GH_REPO=${2:?--repo needs OWNER/REPO}; shift ;;
+    -h|--help) usage; exit 0 ;;
+    -*) die "unknown flag: $1 (see --help)" ;;
+    *) [[ -z $target ]] || die "only one target allowed"; target=$1 ;;
+  esac
+  shift
+done
+[[ -n $target ]] || { usage >&2; exit 2; }
+
+
+if [[ -t 1 ]]; then
+  B=$'\e[1m' D=$'\e[2m' Y=$'\e[33m' G=$'\e[32m' C=$'\e[36m' R=$'\e[31m' N=$'\e[0m'
+else
+  B="" D="" Y="" G="" C="" R="" N=""
+fi
+die() { echo "${R}error:${N} $*" >&2; exit 1; }
+
+kind="" num=""
+if [[ $target =~ ^https?://[^/]+/([^/]+/[^/]+)/(pull|stack)/([0-9]+) ]]; then
+  export GH_REPO=${BASH_REMATCH[1]}
+  kind=${BASH_REMATCH[2]} num=${BASH_REMATCH[3]}
+elif [[ $target =~ ^#?([0-9]+)$ ]]; then
+  num=${BASH_REMATCH[1]}
+else
+  die "target must be a PR/stack number or URL: $target"
+fi
+
+repo_info=$(gh api "repos/{owner}/{repo}" -q '[.full_name, .default_branch] | @tsv' 2>&1) \
+  || die "cannot tell the repo (run inside a checkout, pass a URL or -R): $repo_info"
+IFS=$'\t' read -r repo default <<<"$repo_info"
+
+# One call for all open PRs; the stack is walked locally from this.
+declare -A P_HEAD P_BASE P_DRAFT P_TITLE BY_HEAD
+list=$(gh pr list --state open --limit 1000 \
+  --json number,headRefName,baseRefName,isDraft,isCrossRepository,title \
+  -q '.[] | [.number, .headRefName, .baseRefName, .isDraft, .isCrossRepository, .title]
+      | @tsv' 2>&1) \
+  || die "cannot list PRs in $repo: $list"
+while IFS=$'\t' read -r n head base draft cross title; do
+  [[ -n $n ]] || continue
+  P_HEAD[$n]=$head P_BASE[$n]=$base P_DRAFT[$n]=$draft P_TITLE[$n]=$title
+  # A fork's branch is not a branch here, even when the names match.
+  [[ $cross == true ]] || BY_HEAD[$head]=$n
+done <<<"$list"
+
+# PR and stack numbers share one sequence, so a number is one or the other.
+[[ -z $kind && -n ${P_HEAD[$num]:-} ]] && kind=pull
+if [[ $kind == pull ]]; then
+  [[ -n ${P_HEAD[$num]:-} ]] || die "#$num is not an open PR"
+  leaf=$num label="up to #$num"
+else
+  leaf=$(gh api "repos/{owner}/{repo}/stacks/$num" \
+    -q '[.pull_requests[] | select(.state == "open")] | last | .number // empty' 2>&1) \
+    || die "#$num is not an open PR or a stack in $repo; wrong checkout? pass a URL or -R"
+  [[ -n $leaf ]] || die "stack #$num has no open PRs"
+  label="stack #$num"
+fi
+
+chain=()
+pr=$leaf
+while [[ -n $pr ]]; do
+  ((${#chain[@]} < 50)) || die "stack deeper than 50 PRs, base branches loop?"
+  chain=("$pr" "${chain[@]}")
+  [[ ${P_BASE[$pr]} == "$default" ]] && break
+  pr=${BY_HEAD[${P_BASE[$pr]}]:-}
+done
+
+# One GraphQL query for every "behind" count.
+q="" i=0
+esc() { local s=${1//\\/\\\\}; printf '%s' "${s//\"/\\\"}"; }
+for n in "${chain[@]}"; do
+  q+="c$i: ref(qualifiedName: \"refs/heads/$(esc "${P_BASE[$n]}")\") "
+  q+="{ compare(headRef: \"$(esc "${P_HEAD[$n]}")\") { behindBy } } "
+  ((++i))
+done
+counts=$(gh api graphql -F owner='{owner}' -F name='{repo}' \
+  -f query="query(\$owner: String!, \$name: String!) {
+    repository(owner: \$owner, name: \$name) { $q } }" \
+  -q ".data.repository | [range(${#chain[@]}) as \$k | .[\"c\\(\$k)\"].compare.behindBy // -1]
+      | @tsv" 2>&1) \
+  || die "cannot compare branches: $counts"
+read -r -a counts <<<"$counts"
+
+behind() { gh api "repos/$repo/compare/$1...$2" -q .behind_by; }
+
+echo
+echo "${B}$repo${N} · $label · merge, bottom to top"
+echo
+# Once one PR is updated, every PR above it gets new commits and needs updating too.
+first="" todo=0 i=-1
+for n in "${chain[@]}"; do
+  b=${counts[++i]}
+  if [[ -n $first ]]; then status="" color=$C mark="●"
+  elif ((b > 0)); then first=$n status="  $b behind ${P_BASE[$n]}" color=$Y mark="●"
+  elif ((b < 0)); then die "cannot compare ${P_HEAD[$n]} with ${P_BASE[$n]}"
+  else status="" color=$G mark="○"
+  fi
+  [[ -n $first ]] && ((++todo))
+  head=${P_HEAD[$n]} title=${P_TITLE[$n]}
+  # Titles usually repeat the ticket key that is already in the branch name.
+  [[ $title =~ ^([A-Z]+-[0-9]+)[[:space:]:]+(.*)$ && $head == "${BASH_REMATCH[1]}"* ]] \
+    && title=${BASH_REMATCH[2]}
+  [[ ${P_DRAFT[$n]} == true ]] && title+=" ${D}(draft)${N}"
+  echo "${color}${mark}${N} ${B}#$n${N}  $title${color}$status${N}"
+done
+echo
+
+if ((todo == 0)); then
+  echo "${G}Nothing to update.${N}"
+  exit 0
+fi
+if ! $yes; then
+  printf "Update %s PR%s, starting at #%s? [y/N] " "$todo" "$( ((todo > 1)) && echo s)" "$first"
+  { exec 3</dev/tty; } 2>/dev/null || { echo; die "no terminal to confirm on, pass -y"; }
+  read -r ans <&3 || ans=""
+  [[ $ans =~ ^[Yy]([Ee][Ss])?$ ]] || { echo "Aborted."; exit 1; }
+fi
+
+started=false
+for n in "${chain[@]}"; do
+  [[ $n == "$first" ]] && started=true
+  $started || continue
+  head=${P_HEAD[$n]} base=${P_BASE[$n]}
+  printf "  ${B}#%-6s${N}  merge from %s … " "$n" "$base"
+  out=$(gh pr update-branch "$n" 2>&1) \
+    || { echo "${R}failed${N}"; die "#$n: $out (conflict? fix it and rerun)"; }
+  # The server-side update can land after the CLI returns; the next PR needs it.
+  for _ in $(seq 60); do
+    [[ $(behind "$base" "$head") == 0 ]] && { echo "${G}done${N}"; continue 2; }
+    sleep 3
+  done
+  echo "${R}timeout${N}"
+  die "#$n still behind $base after 3 minutes"
+done
+echo
+echo "${G}Done.${N}"
