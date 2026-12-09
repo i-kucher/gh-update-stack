@@ -1,0 +1,45 @@
+# Changelog
+
+## 0.2.1 - 2026-12-09
+
+### Changed
+
+- The script is split into one function per step, called from a short
+  `main`. Behavior and output are unchanged.
+
+## 0.2.0 - 2026-12-09
+
+### Added
+
+- Conflict preview. Before asking for confirmation, the updates are merged
+  locally with `git merge-tree`, bottom to top, and the files each PR will
+  conflict on are listed. Each simulated merge becomes the base of the next
+  PR, so conflicts that only appear after a lower PR is updated are shown
+  too. Needs a checkout of the repository; nothing is pushed.
+- Interactive resolution. When `gh pr update-branch` fails, the base is
+  merged into the PR branch in a temporary worktree outside your checkout,
+  with a `[m]ergetool [s]hell [c]ontinue [a]bort` menu. `c` refuses to
+  commit while files are unmerged, changes are unstaged or conflict markers
+  are left. The merge is committed with git's default message and
+  `# Conflicts:` list, then pushed after confirmation (skipped with `-y`),
+  never forced. A rejected push keeps the worktree.
+- The checkout's remote is found even when it still uses a renamed
+  repository's old name.
+
+### Changed
+
+- Without a terminal, or outside a checkout, a failed update stops the run
+  as before.
+
+## 0.1.0 - 2026-12-09
+
+### Added
+
+- Update every PR in a stack with its base branch, bottom to top, using
+  `gh pr update-branch`.
+- Targets: a PR number or URL (the stack up to that PR) or a stack number
+  or URL (every open PR in the stack).
+- Shows how far each PR is behind, using one GraphQL query, and asks for
+  confirmation (`-y` to skip). `-R` picks the repository.
+- Waits until each PR is no longer behind its base before updating the
+  next one. Stops at the first failed update.

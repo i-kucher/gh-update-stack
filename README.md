@@ -28,3 +28,7 @@ gh-update-stack https://github.com/OWNER/REPO/stack/123
 gh-update-stack 456          # up to and including PR 456
 gh-update-stack --help
 ```
+
+## Changes
+
+See [CHANGELOG.md](CHANGELOG.md).
