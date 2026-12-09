@@ -25,6 +25,10 @@ is the tap.
   GitHub release from that version's `CHANGELOG.md` section and commits
   the formulas to `main`.
 - `CHANGELOG.md`: one section per release; the release notes come from it.
+- `tests/`: behavior tests against a fake GitHub, run by
+  `.github/workflows/test.yml`.
+- The script's `VERSION=dev` line is replaced with the release version by
+  the formula at install time.
 
 ## Rules
 
@@ -67,26 +71,32 @@ is the tap.
 
 ### Commits and privacy
 
-- The repo is public. Commit as `Ihor Kucher
-  <213421706+i-kucher@users.noreply.github.com>`. Never commit an
-  employer email, employer names, internal hostnames or repository names,
-  tokens or other personal data, in code, docs, tests or commit messages.
-- History is not rewritten. If something private is pushed, stop and tell
-  the owner: a force-push does not remove it from GitHub.
+The repo is public, and anything pushed stays on GitHub even after a
+force-push.
+
+- Commit as `Ihor Kucher <213421706+i-kucher@users.noreply.github.com>`.
+- Keep out personal data, private emails, internal hostnames or repo
+  names, and secrets.
+- If something private gets pushed, stop and tell the owner.
 
 ## Checking a change
 
-There is no test suite. Before pushing a script change:
+Run the tests before pushing a script change:
 
-- `bash -n gh-update-stack`
-- `gh-update-stack --help`
-- A read-only run against a real stack, answering `n` at the
-  confirmation (or with stdin from `/dev/null`): it shows the plan and the
-  conflict preview and pushes nothing.
-- For the update and resolution paths, use a fake GitHub: a local bare
-  repo as the remote and a `gh` stub on `PATH` that answers `api`,
-  `pr list` and `pr update-branch` from it. Never test them against real
-  PRs; every update pushes and triggers CI.
+```bash
+python3 -m unittest discover -s tests
+```
+
+They need bash 4.2 or newer (`TEST_BASH=/path/to/bash` to pick one), git
+2.38 or newer and Python 3.10 or newer, nothing else. Each test runs the
+script in a pseudo-terminal against a fake GitHub: a local bare repo as the
+remote and a `gh` stub on `PATH`. The `test` workflow runs them on every
+push and pull request.
+
+A behavior change needs a test in `tests/test_gh_update_stack.py`. Never
+test against real PRs: every update pushes and triggers CI. To see a real
+stack, run the script and answer `n` at the confirmation; that pushes
+nothing.
 
 ## Writing style
 

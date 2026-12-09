@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Release builds replace this line; see scripts/formula.sh.
+VERSION=dev
+
 usage() {
   cat <<'EOF'
 Update every PR in a stack with its base branch, bottom to top, using
@@ -22,6 +25,7 @@ Flags:
   -y, --yes          do not ask for confirmation
   -R, --repo O/R     repository (default: current dir, or taken from the URL)
   -h, --help         show this help
+      --version      show the version
 
 Before asking, the updates are merged locally with `git merge-tree`, bottom
 to top, and the files that will conflict are listed. This needs a checkout
@@ -98,6 +102,7 @@ parse_args() {
       -y|--yes) yes=true ;;
       -R|--repo) export GH_REPO=${2:?--repo needs OWNER/REPO}; shift ;;
       -h|--help) usage; exit 0 ;;
+      --version) echo "gh-update-stack $VERSION"; exit 0 ;;
       -*) die "unknown flag: $1 (see --help)" ;;
       *) [[ -z $target ]] || die "only one target allowed"; target=$1 ;;
     esac

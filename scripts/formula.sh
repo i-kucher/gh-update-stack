@@ -27,15 +27,22 @@ $2
 
   def install
     inreplace "gh-update-stack", %r{\A#!/usr/bin/env bash}, "#!#{formula_opt_bin("bash")}/bash"
-    bin.install "gh-update-stack"
+$set_version    bin.install "gh-update-stack"
   end
 
   test do
     assert_match "update-branch", shell_output("#{bin}/gh-update-stack --help")
-  end
+$test_version  end
 end
 RUBY
 }
+
+# The script has a VERSION line from 0.3.0 on.
+set_version="" test_version=""
+if [[ $(printf '%s\n' 0.3.0 "$version" | sort -V | head -1) == 0.3.0 ]]; then
+  set_version='    inreplace "gh-update-stack", /^VERSION=dev$/, "VERSION=#{version}"'$'\n'
+  test_version='    assert_equal "gh-update-stack #{version}\n", shell_output("#{bin}/gh-update-stack --version")'$'\n'
+fi
 
 mkdir -p Formula
 formula "GhUpdateStackAT${version//./}" \

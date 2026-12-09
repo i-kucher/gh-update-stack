@@ -42,6 +42,7 @@ brew link --force gh-update-stack@0.2.0
 gh-update-stack https://github.com/OWNER/REPO/stack/123
 gh-update-stack 456          # up to and including PR 456
 gh-update-stack --help
+gh-update-stack --version
 ```
 
 ## Changes

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0 - 2026-12-09
+
+### Added
+
+- `--version` prints the installed version. A copy run from a git checkout
+  prints `dev`.
+
 ## 0.2.2 - 2026-12-09
 
 ### Added
