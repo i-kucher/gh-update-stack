@@ -1,0 +1,41 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency: release
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Create the GitHub release from the changelog
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          git show "$TAG:CHANGELOG.md" \
+            | awk -v v="${TAG#v}" '/^## /{p = ($2 == v); next} p' \
+            | sed -e '/./,$!d' >notes.md
+          [ -s notes.md ] || { echo "::error::no CHANGELOG.md section for ${TAG#v}"; exit 1; }
+          gh release create "$TAG" --verify-tag --title "$TAG" -F notes.md
+
+      - name: Commit the formulas
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          scripts/formula.sh "${TAG#v}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula
+          git commit -m "Formula: ${TAG#v}"
+          git push origin HEAD:main
