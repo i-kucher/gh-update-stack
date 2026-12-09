@@ -44,29 +44,16 @@ stops at the first failed update instead.
 EOF
 }
 
+# --- output and prompts ------------------------------------------------------
 
-die() { echo "error: $*" >&2; exit 1; }
+setup_colors() {
+  if [[ -t 1 ]]; then
+    B=$'\e[1m' D=$'\e[2m' Y=$'\e[33m' G=$'\e[32m' C=$'\e[36m' R=$'\e[31m' N=$'\e[0m'
+  else
+    B="" D="" Y="" G="" C="" R="" N=""
+  fi
+}
 
-target=""
-yes=false
-while (($#)); do
-  case $1 in
-    -y|--yes) yes=true ;;
-    -R|--repo) export GH_REPO=${2:?--repo needs OWNER/REPO}; shift ;;
-    -h|--help) usage; exit 0 ;;
-    -*) die "unknown flag: $1 (see --help)" ;;
-    *) [[ -z $target ]] || die "only one target allowed"; target=$1 ;;
-  esac
-  shift
-done
-[[ -n $target ]] || { usage >&2; exit 2; }
-
-
-if [[ -t 1 ]]; then
-  B=$'\e[1m' D=$'\e[2m' Y=$'\e[33m' G=$'\e[32m' C=$'\e[36m' R=$'\e[31m' N=$'\e[0m'
-else
-  B="" D="" Y="" G="" C="" R="" N=""
-fi
 die() { echo "${R}error:${N} $*" >&2; exit 1; }
 
 # Prompts read the terminal, so they work when stdin is not one.
@@ -78,89 +65,7 @@ ask() {
 }
 said_yes() { [[ $REPLY =~ ^[Yy]([Ee][Ss])?$ ]]; }
 
-kind="" num=""
-if [[ $target =~ ^https?://[^/]+/([^/]+/[^/]+)/(pull|stack)/([0-9]+) ]]; then
-  export GH_REPO=${BASH_REMATCH[1]}
-  kind=${BASH_REMATCH[2]} num=${BASH_REMATCH[3]}
-elif [[ $target =~ ^#?([0-9]+)$ ]]; then
-  num=${BASH_REMATCH[1]}
-else
-  die "target must be a PR/stack number or URL: $target"
-fi
-
-repo_info=$(gh api "repos/{owner}/{repo}" -q '[.full_name, .default_branch] | @tsv' 2>&1) \
-  || die "cannot tell the repo (run inside a checkout, pass a URL or -R): $repo_info"
-IFS=$'\t' read -r repo default <<<"$repo_info"
-
-# The git remote of the current checkout that points at the repo, if any.
-remote=""
-if git rev-parse --git-dir >/dev/null 2>&1; then
-  for r in $(git remote); do
-    url=$(git remote get-url "$r") url=${url%/} url=${url%.git}
-    [[ ${url,,} == *[:/]"${repo,,}" ]] && { remote=$r; break; }
-  done
-  # A renamed repo keeps working under its old name; GitHub resolves it.
-  if [[ -z $remote ]]; then
-    for r in $(git remote); do
-      url=$(git remote get-url "$r") url=${url%/} url=${url%.git}
-      [[ $url =~ [:/]([^/:]+/[^/:]+)$ ]] || continue
-      [[ $(gh api "repos/${BASH_REMATCH[1]}" -q .full_name 2>/dev/null) == "$repo" ]] \
-        && { remote=$r; break; }
-    done
-  fi
-fi
-
-# One call for all open PRs; the stack is walked locally from this.
-declare -A P_HEAD P_BASE P_DRAFT P_TITLE BY_HEAD CONFLICTS
-list=$(gh pr list --state open --limit 1000 \
-  --json number,headRefName,baseRefName,isDraft,isCrossRepository,title \
-  -q '.[] | [.number, .headRefName, .baseRefName, .isDraft, .isCrossRepository, .title]
-      | @tsv' 2>&1) \
-  || die "cannot list PRs in $repo: $list"
-while IFS=$'\t' read -r n head base draft cross title; do
-  [[ -n $n ]] || continue
-  P_HEAD[$n]=$head P_BASE[$n]=$base P_DRAFT[$n]=$draft P_TITLE[$n]=$title
-  # A fork's branch is not a branch here, even when the names match.
-  [[ $cross == true ]] || BY_HEAD[$head]=$n
-done <<<"$list"
-
-# PR and stack numbers share one sequence, so a number is one or the other.
-[[ -z $kind && -n ${P_HEAD[$num]:-} ]] && kind=pull
-if [[ $kind == pull ]]; then
-  [[ -n ${P_HEAD[$num]:-} ]] || die "#$num is not an open PR"
-  leaf=$num label="up to #$num"
-else
-  leaf=$(gh api "repos/{owner}/{repo}/stacks/$num" \
-    -q '[.pull_requests[] | select(.state == "open")] | last | .number // empty' 2>&1) \
-    || die "#$num is not an open PR or a stack in $repo; wrong checkout? pass a URL or -R"
-  [[ -n $leaf ]] || die "stack #$num has no open PRs"
-  label="stack #$num"
-fi
-
-chain=()
-pr=$leaf
-while [[ -n $pr ]]; do
-  ((${#chain[@]} < 50)) || die "stack deeper than 50 PRs, base branches loop?"
-  chain=("$pr" "${chain[@]}")
-  [[ ${P_BASE[$pr]} == "$default" ]] && break
-  pr=${BY_HEAD[${P_BASE[$pr]}]:-}
-done
-
-# One GraphQL query for every "behind" count.
-q="" i=0
-esc() { local s=${1//\\/\\\\}; printf '%s' "${s//\"/\\\"}"; }
-for n in "${chain[@]}"; do
-  q+="c$i: ref(qualifiedName: \"refs/heads/$(esc "${P_BASE[$n]}")\") "
-  q+="{ compare(headRef: \"$(esc "${P_HEAD[$n]}")\") { behindBy } } "
-  ((++i))
-done
-counts=$(gh api graphql -F owner='{owner}' -F name='{repo}' \
-  -f query="query(\$owner: String!, \$name: String!) {
-    repository(owner: \$owner, name: \$name) { $q } }" \
-  -q ".data.repository | [range(${#chain[@]}) as \$k | .[\"c\\(\$k)\"].compare.behindBy // -1]
-      | @tsv" 2>&1) \
-  || die "cannot compare branches: $counts"
-read -r -a counts <<<"$counts"
+# --- git and GitHub helpers --------------------------------------------------
 
 behind() { gh api "repos/$repo/compare/$1...$2" -q .behind_by; }
 
@@ -175,89 +80,227 @@ fetch() {
   git fetch -q "$remote" "${specs[@]}"
 }
 
-# Once one PR is updated, every PR above it gets new commits and needs updating too.
-first="" todo=0 i=-1
-for n in "${chain[@]}"; do
-  b=${counts[++i]}
-  [[ -z $first ]] && ((b < 0)) && die "cannot compare ${P_HEAD[$n]} with ${P_BASE[$n]}"
-  [[ -z $first ]] && ((b > 0)) && first=$n
-  [[ -n $first ]] && ((++todo))
-done
+# The server-side update can land after the CLI returns; the next PR needs it.
+wait_synced() {
+  for _ in $(seq 60); do
+    [[ $(behind "$1" "$2") == 0 ]] && return 0
+    sleep 3
+  done
+  return 1
+}
+
+# --- steps, in the order main runs them ---------------------------------------
+
+parse_args() {
+  target="" yes=false
+  while (($#)); do
+    case $1 in
+      -y|--yes) yes=true ;;
+      -R|--repo) export GH_REPO=${2:?--repo needs OWNER/REPO}; shift ;;
+      -h|--help) usage; exit 0 ;;
+      -*) die "unknown flag: $1 (see --help)" ;;
+      *) [[ -z $target ]] || die "only one target allowed"; target=$1 ;;
+    esac
+    shift
+  done
+  [[ -n $target ]] || { usage >&2; exit 2; }
+}
+
+# Sets kind (pull, stack or empty when only a number is given) and num.
+parse_target() {
+  kind="" num=""
+  if [[ $target =~ ^https?://[^/]+/([^/]+/[^/]+)/(pull|stack)/([0-9]+) ]]; then
+    export GH_REPO=${BASH_REMATCH[1]}
+    kind=${BASH_REMATCH[2]} num=${BASH_REMATCH[3]}
+  elif [[ $target =~ ^#?([0-9]+)$ ]]; then
+    num=${BASH_REMATCH[1]}
+  else
+    die "target must be a PR/stack number or URL: $target"
+  fi
+}
+
+load_repo() {
+  local info
+  info=$(gh api "repos/{owner}/{repo}" -q '[.full_name, .default_branch] | @tsv' 2>&1) \
+    || die "cannot tell the repo (run inside a checkout, pass a URL or -R): $info"
+  IFS=$'\t' read -r repo default <<<"$info"
+}
+
+# The git remote of the current checkout that points at the repo, if any.
+find_remote() {
+  local r url
+  remote=""
+  git rev-parse --git-dir >/dev/null 2>&1 || return 0
+  for r in $(git remote); do
+    url=$(git remote get-url "$r") url=${url%/} url=${url%.git}
+    [[ ${url,,} == *[:/]"${repo,,}" ]] && { remote=$r; return 0; }
+  done
+  # A renamed repo keeps working under its old name; GitHub resolves it.
+  for r in $(git remote); do
+    url=$(git remote get-url "$r") url=${url%/} url=${url%.git}
+    [[ $url =~ [:/]([^/:]+/[^/:]+)$ ]] || continue
+    [[ $(gh api "repos/${BASH_REMATCH[1]}" -q .full_name 2>/dev/null) == "$repo" ]] \
+      && { remote=$r; return 0; }
+  done
+}
+
+# One call for all open PRs; the stack is walked locally from this.
+load_prs() {
+  local list n head base draft cross title
+  declare -gA P_HEAD=() P_BASE=() P_DRAFT=() P_TITLE=() BY_HEAD=()
+  list=$(gh pr list --state open --limit 1000 \
+    --json number,headRefName,baseRefName,isDraft,isCrossRepository,title \
+    -q '.[] | [.number, .headRefName, .baseRefName, .isDraft, .isCrossRepository, .title]
+        | @tsv' 2>&1) \
+    || die "cannot list PRs in $repo: $list"
+  while IFS=$'\t' read -r n head base draft cross title; do
+    [[ -n $n ]] || continue
+    P_HEAD[$n]=$head P_BASE[$n]=$base P_DRAFT[$n]=$draft P_TITLE[$n]=$title
+    # A fork's branch is not a branch here, even when the names match.
+    [[ $cross == true ]] || BY_HEAD[$head]=$n
+  done <<<"$list"
+}
+
+# Sets chain to the PRs to consider, bottom first, and label for the header.
+build_chain() {
+  local leaf pr
+  # PR and stack numbers share one sequence, so a number is one or the other.
+  [[ -z $kind && -n ${P_HEAD[$num]:-} ]] && kind=pull
+  if [[ $kind == pull ]]; then
+    [[ -n ${P_HEAD[$num]:-} ]] || die "#$num is not an open PR"
+    leaf=$num label="up to #$num"
+  else
+    leaf=$(gh api "repos/{owner}/{repo}/stacks/$num" \
+      -q '[.pull_requests[] | select(.state == "open")] | last | .number // empty' 2>&1) \
+      || die "#$num is not an open PR or a stack in $repo; wrong checkout? pass a URL or -R"
+    [[ -n $leaf ]] || die "stack #$num has no open PRs"
+    label="stack #$num"
+  fi
+
+  chain=()
+  pr=$leaf
+  while [[ -n $pr ]]; do
+    ((${#chain[@]} < 50)) || die "stack deeper than 50 PRs, base branches loop?"
+    chain=("$pr" "${chain[@]}")
+    [[ ${P_BASE[$pr]} == "$default" ]] && break
+    pr=${BY_HEAD[${P_BASE[$pr]}]:-}
+  done
+}
+
+# Sets counts[i] to how far chain[i] is behind its base (-1 if unknown),
+# using one GraphQL query for the whole chain.
+count_behind() {
+  local q="" i=0 n out
+  esc() { local s=${1//\\/\\\\}; printf '%s' "${s//\"/\\\"}"; }
+  for n in "${chain[@]}"; do
+    q+="c$i: ref(qualifiedName: \"refs/heads/$(esc "${P_BASE[$n]}")\") "
+    q+="{ compare(headRef: \"$(esc "${P_HEAD[$n]}")\") { behindBy } } "
+    ((++i))
+  done
+  out=$(gh api graphql -F owner='{owner}' -F name='{repo}' \
+    -f query="query(\$owner: String!, \$name: String!) {
+      repository(owner: \$owner, name: \$name) { $q } }" \
+    -q ".data.repository | [range(${#chain[@]}) as \$k | .[\"c\\(\$k)\"].compare.behindBy // -1]
+        | @tsv" 2>&1) \
+    || die "cannot compare branches: $out"
+  read -r -a counts <<<"$out"
+}
+
+# Sets first to the lowest PR that is behind, and todo to how many PRs get
+# updated. Once one PR is updated, every PR above it gets new commits too.
+find_first() {
+  local n b i=-1
+  first="" todo=0
+  for n in "${chain[@]}"; do
+    b=${counts[++i]}
+    [[ -z $first ]] && ((b < 0)) && die "cannot compare ${P_HEAD[$n]} with ${P_BASE[$n]}"
+    [[ -z $first ]] && ((b > 0)) && first=$n
+    [[ -n $first ]] && ((++todo))
+  done
+  return 0
+}
 
 # Replay the updates locally to see which ones will conflict. Each merge
 # result becomes the base of the next PR, as it will after the real update;
 # the commits it writes are never referenced and get garbage-collected.
-conflict_note=""
-if [[ -n $first && -z $remote ]]; then
-  conflict_note="${D}conflicts not checked: not in a checkout of $repo${N}"
-elif [[ -n $first ]]; then
+# Sets CONFLICTS[pr] to the conflicting files, and conflict_note when the
+# check could not run.
+preview_conflicts() {
+  local branches n sim="" started=false base_sha head_sha out rc
+  declare -gA CONFLICTS=()
+  conflict_note=""
+  [[ -n $first ]] || return 0
+  if [[ -z $remote ]]; then
+    conflict_note="${D}conflicts not checked: not in a checkout of $repo${N}"
+    return 0
+  fi
   branches=("${P_BASE[$first]}")
   for n in "${chain[@]}"; do branches+=("${P_HEAD[$n]}"); done
   if ! fetch "${branches[@]}"; then
     conflict_note="${Y}conflicts not checked: cannot fetch from $remote${N}"
-  else
-    sim="" started=false
-    for n in "${chain[@]}"; do
-      [[ $n == "$first" ]] && started=true
-      $started || continue
-      base_sha=${sim:-$(git rev-parse "$remote/${P_BASE[$n]}")}
-      head_sha=$(git rev-parse "$remote/${P_HEAD[$n]}")
-      rc=0
-      out=$(git merge-tree --write-tree --name-only --no-messages "$head_sha" "$base_sha") \
-        || rc=$?
-      if ((rc > 1)); then
-        conflict_note="${Y}conflicts not checked above #$n: git merge-tree failed${N}"
-        break
-      fi
-      ((rc == 1)) && CONFLICTS[$n]=$(tail -n +2 <<<"$out" | sed '/^$/d' | sort -u)
-      sim=$(git commit-tree "${out%%$'\n'*}" -p "$head_sha" -p "$base_sha" -m update)
-    done
+    return 0
   fi
-fi
+  for n in "${chain[@]}"; do
+    [[ $n == "$first" ]] && started=true
+    $started || continue
+    base_sha=${sim:-$(git rev-parse "$remote/${P_BASE[$n]}")}
+    head_sha=$(git rev-parse "$remote/${P_HEAD[$n]}")
+    rc=0
+    out=$(git merge-tree --write-tree --name-only --no-messages "$head_sha" "$base_sha") \
+      || rc=$?
+    if ((rc > 1)); then
+      conflict_note="${Y}conflicts not checked above #$n: git merge-tree failed${N}"
+      return 0
+    fi
+    ((rc == 1)) && CONFLICTS[$n]=$(tail -n +2 <<<"$out" | sed '/^$/d' | sort -u)
+    sim=$(git commit-tree "${out%%$'\n'*}" -p "$head_sha" -p "$base_sha" -m update)
+  done
+}
 
-echo
-echo "${B}$repo${N} · $label · merge, bottom to top"
-echo
-started=false i=-1
-for n in "${chain[@]}"; do
-  b=${counts[++i]}
-  [[ $n == "$first" ]] && started=true
-  if [[ $n == "$first" ]]; then status="  $b behind ${P_BASE[$n]}" color=$Y mark="●"
-  elif $started; then status="" color=$C mark="●"
-  else status="" color=$G mark="○"
-  fi
-  head=${P_HEAD[$n]} title=${P_TITLE[$n]}
-  # Titles usually repeat the ticket key that is already in the branch name.
-  [[ $title =~ ^([A-Z]+-[0-9]+)[[:space:]:]+(.*)$ && $head == "${BASH_REMATCH[1]}"* ]] \
-    && title=${BASH_REMATCH[2]}
-  [[ ${P_DRAFT[$n]} == true ]] && title+=" ${D}(draft)${N}"
-  echo "${color}${mark}${N} ${B}#$n${N}  $title${color}$status${N}"
-  if [[ -n ${CONFLICTS[$n]:-} ]]; then
-    while read -r f; do echo "    ${R}✗${N} $f"; done <<<"${CONFLICTS[$n]}"
-  fi
-done
-echo
-[[ -n $conflict_note ]] && { echo "$conflict_note"; echo; }
+print_plan() {
+  local n b head title status color mark f started=false i=-1
+  echo
+  echo "${B}$repo${N} · $label · merge, bottom to top"
+  echo
+  for n in "${chain[@]}"; do
+    b=${counts[++i]}
+    [[ $n == "$first" ]] && started=true
+    if [[ $n == "$first" ]]; then status="  $b behind ${P_BASE[$n]}" color=$Y mark="●"
+    elif $started; then status="" color=$C mark="●"
+    else status="" color=$G mark="○"
+    fi
+    head=${P_HEAD[$n]} title=${P_TITLE[$n]}
+    # Titles usually repeat the ticket key that is already in the branch name.
+    [[ $title =~ ^([A-Z]+-[0-9]+)[[:space:]:]+(.*)$ && $head == "${BASH_REMATCH[1]}"* ]] \
+      && title=${BASH_REMATCH[2]}
+    [[ ${P_DRAFT[$n]} == true ]] && title+=" ${D}(draft)${N}"
+    echo "${color}${mark}${N} ${B}#$n${N}  $title${color}$status${N}"
+    if [[ -n ${CONFLICTS[$n]:-} ]]; then
+      while read -r f; do echo "    ${R}✗${N} $f"; done <<<"${CONFLICTS[$n]}"
+    fi
+  done
+  echo
+  [[ -n $conflict_note ]] && { echo "$conflict_note"; echo; }
+  return 0
+}
 
-if ((todo == 0)); then
-  echo "${G}Nothing to update.${N}"
-  exit 0
-fi
-if ! $yes; then
+confirm() {
+  $yes && return 0
   ask "$(printf "Update %s PR%s, starting at #%s? [y/N] " \
     "$todo" "$( ((todo > 1)) && echo s)" "$first")" "pass -y"
   said_yes || { echo "Aborted."; exit 1; }
-fi
+}
+
+# --- local conflict resolution ------------------------------------------------
 
 WT="" WT_TMP=""
+
 remove_worktree() {
   [[ -n $WT ]] || return 0
   git worktree remove --force "$WT" >/dev/null 2>&1 || true
   rm -rf "$WT_TMP"
   WT="" WT_TMP=""
 }
-trap remove_worktree EXIT
-trap 'exit 130' INT TERM HUP
 
 unmerged() { git -C "$WT" diff --name-only --diff-filter=U; }
 
@@ -284,36 +327,42 @@ commit_merge() {
   fi
 }
 
+# Loop over the [m]ergetool [s]hell [c]ontinue [a]bort menu until the merge
+# is committed.
+resolve_menu() {
+  local base=$1 msg=$2 f
+  while :; do
+    if [[ -n $(unmerged) ]]; then
+      echo "    ${R}conflicts:${N}"
+      while read -r f; do echo "      $f"; done < <(unmerged)
+    fi
+    ask "    [m]ergetool  [s]hell  [c]ontinue  [a]bort: "
+    case ${REPLY,,} in
+      m|mergetool) git -C "$WT" mergetool </dev/tty || true ;;
+      s|shell)
+        echo "    ${D}resolve, git add, then exit to come back${N}"
+        (cd "$WT" && exec "${SHELL:-bash}") </dev/tty || true ;;
+      c|continue) commit_merge "$base" "$msg" && return 0 ;;
+      a|abort) echo "Aborted."; exit 1 ;;
+    esac
+  done
+}
+
 # Merge the base into the PR branch in a temporary worktree, let the user
 # resolve the conflicts, then push the merge to the PR branch.
 resolve_locally() {
-  local n=$1 head=$2 base=$3 f kept msg
+  local n=$1 head=$2 base=$3 kept msg
   msg="Merge branch '$base' into $head"
   fetch "$base" "$head" || die "#$n: cannot fetch $base and $head from $remote"
   WT_TMP=$(mktemp -d "${TMPDIR:-/tmp}/gh-update-stack.XXXXXX")
   WT=$WT_TMP/pr-$n
   git worktree add -q --detach "$WT" "$remote/$head" || die "#$n: cannot create a worktree"
   echo "    merging $base into $head in ${B}$WT${N}"
-  if ! git -C "$WT" merge -q --no-edit -m "$msg" "$remote/$base" \
-      >/dev/null 2>&1; then
+  if ! git -C "$WT" merge -q --no-edit -m "$msg" "$remote/$base" >/dev/null 2>&1; then
     [[ -n $(unmerged) ]] || die "#$n: git merge of $base failed in $WT"
     # Same message as git's own conflicted merge, with the "# Conflicts:" list kept.
     msg+=$'\n\n# Conflicts:'$'\n'$(unmerged | sed $'s/^/#\t/')
-    while :; do
-      if [[ -n $(unmerged) ]]; then
-        echo "    ${R}conflicts:${N}"
-        while read -r f; do echo "      $f"; done < <(unmerged)
-      fi
-      ask "    [m]ergetool  [s]hell  [c]ontinue  [a]bort: "
-      case ${REPLY,,} in
-        m|mergetool) git -C "$WT" mergetool </dev/tty || true ;;
-        s|shell)
-          echo "    ${D}resolve, git add, then exit to come back${N}"
-          (cd "$WT" && exec "${SHELL:-bash}") </dev/tty || true ;;
-        c|continue) commit_merge "$base" "$msg" && break ;;
-        a|abort) echo "Aborted."; exit 1 ;;
-      esac
-    done
+    resolve_menu "$base" "$msg"
   fi
   git --no-pager -C "$WT" log -1 --format="    %h %s"
   if ! $yes; then
@@ -327,31 +376,52 @@ resolve_locally() {
   remove_worktree
 }
 
-# The server-side update can land after the CLI returns; the next PR needs it.
-wait_synced() {
-  for _ in $(seq 60); do
-    [[ $(behind "$1" "$2") == 0 ]] && return 0
-    sleep 3
+# --- update ------------------------------------------------------------------
+
+update_chain() {
+  local n head base out started=false
+  for n in "${chain[@]}"; do
+    [[ $n == "$first" ]] && started=true
+    $started || continue
+    head=${P_HEAD[$n]} base=${P_BASE[$n]}
+    printf "  ${B}#%-6s${N}  merge from %s … " "$n" "$base"
+    if ! out=$(gh pr update-branch "$n" 2>&1); then
+      echo "${R}failed${N}"
+      has_tty || die "#$n: $out (conflict? fix it and rerun)"
+      [[ -n $remote ]] || die "#$n: $out (run inside a checkout of $repo to resolve it here)"
+      echo "    ${D}$out${N}"
+      resolve_locally "$n" "$head" "$base"
+      printf "  ${B}#%-6s${N}  pushed, waiting … " "$n"
+    fi
+    wait_synced "$base" "$head" \
+      || { echo "${R}timeout${N}"; die "#$n still behind $base after 3 minutes"; }
+    echo "${G}done${N}"
   done
-  return 1
 }
 
-started=false
-for n in "${chain[@]}"; do
-  [[ $n == "$first" ]] && started=true
-  $started || continue
-  head=${P_HEAD[$n]} base=${P_BASE[$n]}
-  printf "  ${B}#%-6s${N}  merge from %s … " "$n" "$base"
-  if ! out=$(gh pr update-branch "$n" 2>&1); then
-    echo "${R}failed${N}"
-    has_tty || die "#$n: $out (conflict? fix it and rerun)"
-    [[ -n $remote ]] || die "#$n: $out (run inside a checkout of $repo to resolve it here)"
-    echo "    ${D}$out${N}"
-    resolve_locally "$n" "$head" "$base"
-    printf "  ${B}#%-6s${N}  pushed, waiting … " "$n"
+main() {
+  setup_colors
+  parse_args "$@"
+  parse_target
+  load_repo
+  find_remote
+  load_prs
+  build_chain
+  count_behind
+  find_first
+  preview_conflicts
+  print_plan
+  if ((todo == 0)); then
+    echo "${G}Nothing to update.${N}"
+    exit 0
   fi
-  wait_synced "$base" "$head" || { echo "${R}timeout${N}"; die "#$n still behind $base after 3 minutes"; }
-  echo "${G}done${N}"
-done
-echo
-echo "${G}Done.${N}"
+  confirm
+
+  trap remove_worktree EXIT
+  trap 'exit 130' INT TERM HUP
+  update_chain
+  echo
+  echo "${G}Done.${N}"
+}
+
+main "$@"
