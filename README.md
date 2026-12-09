@@ -15,11 +15,11 @@ Requires bash 4+, git and `gh`.
 
 ```bash
 brew tap i-kucher/gh-update-stack https://github.com/i-kucher/gh-update-stack.git
+brew trust i-kucher/gh-update-stack
 brew install gh-update-stack
 ```
 
-The repo is private: the clone goes through git's credentials
-(`gh auth setup-git` is enough).
+Homebrew refuses formulas from a third-party tap until it is trusted.
 
 ## Usage
 
