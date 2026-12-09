@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.2 - 2026-12-09
+
+### Added
+
+- Homebrew formulas for each version: `brew install gh-update-stack@X.Y.Z`
+  installs that version next to the latest one, without linking it onto
+  `PATH`. Formulas install from the release tarballs.
+
 ## 0.2.1 - 2026-12-09
 
 ### Changed
