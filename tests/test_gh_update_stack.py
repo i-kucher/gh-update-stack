@@ -197,8 +197,9 @@ class GhUpdateStackTest(unittest.TestCase):
     # --- tests -------------------------------------------------------------
 
     def test_version_and_help(self) -> None:
-        r = self.run_plain("--version")
-        self.assertEqual((r.returncode, r.stdout), (0, "gh-update-stack dev\n"))
+        for flag in ("--version", "-v"):
+            r = self.run_plain(flag)
+            self.assertEqual((r.returncode, r.stdout), (0, "gh-update-stack dev\n"))
         r = self.run_plain("--help")
         self.assertEqual(r.returncode, 0)
         self.assertIn("gh pr update-branch", r.stdout)
@@ -261,6 +262,20 @@ class GhUpdateStackTest(unittest.TestCase):
         )
         self.assertEqual(self.remote_git("show", f"{a}:f.txt"), "f-m")
         self.assertEqual(self.refs()["b"], self.start_refs["b"])
+        self.assert_cleaned_up()
+
+    def test_merge_shows_base_and_records_resolutions(self) -> None:
+        """Without any git config: zdiff3 markers, rerere on, kept for the shell."""
+        t = self.term("-y", "2")
+        self.resolve_in_shell(
+            t,
+            "grep -q '^||||||| ' f.txt && git config rerere.enabled"
+            " && echo merge-config-$((40+2))",
+        )
+        t.expect("merge-config-42")
+        t.expect("[a]bort: ")
+        t.send("a")
+        self.assertEqual(t.wait(), 1)
         self.assert_cleaned_up()
 
     def test_continue_refused_while_files_unresolved(self) -> None:

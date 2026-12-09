@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.1 - 2026-12-09
+
+### Added
+
+- `-v` as a short form of `--version`.
+
+### Changed
+
+- Conflict resolution no longer depends on your git config. While a PR is
+  resolved, git runs with `merge.conflictStyle=zdiff3` (conflict markers
+  show the base version), `rerere.enabled=true` (a resolution is replayed,
+  unstaged, when the same conflict comes back) and
+  `mergetool.keepBackup=false`. This also applies to `git mergetool` and
+  the `s` shell. Your `merge.tool` is still used.
+
 ## 0.3.0 - 2026-12-09
 
 ### Added

@@ -25,7 +25,7 @@ Flags:
   -y, --yes          do not ask for confirmation
   -R, --repo O/R     repository (default: current dir, or taken from the URL)
   -h, --help         show this help
-      --version      show the version
+  -v, --version      show the version
 
 Before asking, the updates are merged locally with `git merge-tree`, bottom
 to top, and the files that will conflict are listed. This needs a checkout
@@ -102,7 +102,7 @@ parse_args() {
       -y|--yes) yes=true ;;
       -R|--repo) export GH_REPO=${2:?--repo needs OWNER/REPO}; shift ;;
       -h|--help) usage; exit 0 ;;
-      --version) echo "gh-update-stack $VERSION"; exit 0 ;;
+      -v|--version) echo "gh-update-stack $VERSION"; exit 0 ;;
       -*) die "unknown flag: $1 (see --help)" ;;
       *) [[ -z $target ]] || die "only one target allowed"; target=$1 ;;
     esac
@@ -309,6 +309,19 @@ remove_worktree() {
 
 unmerged() { git -C "$WT" diff --name-only --diff-filter=U; }
 
+# Merge settings for every git command from here on, including mergetool and
+# the resolution shell, whatever the user's git config says. Set through the
+# environment, so no config file is written; existing GIT_CONFIG_* entries
+# are kept.
+use_merge_config() {
+  local i=${GIT_CONFIG_COUNT:-0} kv
+  for kv in merge.conflictStyle=zdiff3 rerere.enabled=true mergetool.keepBackup=false; do
+    export "GIT_CONFIG_KEY_$i=${kv%%=*}" "GIT_CONFIG_VALUE_$i=${kv#*=}"
+    ((++i))
+  done
+  export GIT_CONFIG_COUNT=$i
+}
+
 # Commit the resolved merge in $WT. Returns 1, after saying why, if it is not done.
 commit_merge() {
   local base=$1 msg=$2 markers
@@ -363,6 +376,7 @@ resolve_locally() {
   WT=$WT_TMP/pr-$n
   git worktree add -q --detach "$WT" "$remote/$head" || die "#$n: cannot create a worktree"
   echo "    merging $base into $head in ${B}$WT${N}"
+  use_merge_config
   if ! git -C "$WT" merge -q --no-edit -m "$msg" "$remote/$base" >/dev/null 2>&1; then
     [[ -n $(unmerged) ]] || die "#$n: git merge of $base failed in $WT"
     # Same message as git's own conflicted merge, with the "# Conflicts:" list kept.
