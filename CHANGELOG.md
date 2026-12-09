@@ -22,14 +22,10 @@
   commit while files are unmerged, changes are unstaged or conflict markers
   are left. The merge is committed with git's default message and
   `# Conflicts:` list, then pushed after confirmation (skipped with `-y`),
-  never forced. A rejected push keeps the worktree.
+  never forced. A rejected push keeps the worktree. Without a terminal, or
+  outside a checkout, a failed update still stops the run.
 - The checkout's remote is found even when it still uses a renamed
   repository's old name.
-
-### Changed
-
-- Without a terminal, or outside a checkout, a failed update stops the run
-  as before.
 
 ## 0.1.0 - 2026-12-09
 
