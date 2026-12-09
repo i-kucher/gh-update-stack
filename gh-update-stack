@@ -23,10 +23,24 @@ Flags:
   -R, --repo O/R     repository (default: current dir, or taken from the URL)
   -h, --help         show this help
 
+Before asking, the updates are merged locally with `git merge-tree`, bottom
+to top, and the files that will conflict are listed. This needs a checkout
+of the repository and pushes nothing. Above a conflicting PR the result is
+approximate, since it depends on how the conflict gets resolved.
+
 Each update merges the base into the PR branch, then waits until the branch
 is no longer behind its base, so the next PR merges the updated branch.
-Stops at the first failed update (e.g. a conflict). Every update pushes to
-the PR branch and triggers CI.
+Every update pushes to the PR branch and triggers CI.
+
+When GitHub cannot update a PR (e.g. a conflict), the base is merged into
+the PR branch in a temporary worktree, outside your checkout, and you
+resolve it there:
+  m  run git mergetool
+  s  open a shell in the worktree; exit it to come back
+  c  commit the merge, then push it to the PR branch (asks first unless -y)
+  a  abort
+The push is never forced. Without a terminal, or outside a checkout, it
+stops at the first failed update instead.
 EOF
 }
 
@@ -55,6 +69,15 @@ else
 fi
 die() { echo "${R}error:${N} $*" >&2; exit 1; }
 
+# Prompts read the terminal, so they work when stdin is not one.
+has_tty() { { : </dev/tty; } 2>/dev/null; }
+ask() {
+  printf '%s' "$1"
+  { exec 3</dev/tty; } 2>/dev/null || { echo; die "no terminal to answer on${2:+, $2}"; }
+  read -r REPLY <&3 || REPLY=""
+}
+said_yes() { [[ $REPLY =~ ^[Yy]([Ee][Ss])?$ ]]; }
+
 kind="" num=""
 if [[ $target =~ ^https?://[^/]+/([^/]+/[^/]+)/(pull|stack)/([0-9]+) ]]; then
   export GH_REPO=${BASH_REMATCH[1]}
@@ -69,8 +92,26 @@ repo_info=$(gh api "repos/{owner}/{repo}" -q '[.full_name, .default_branch] | @t
   || die "cannot tell the repo (run inside a checkout, pass a URL or -R): $repo_info"
 IFS=$'\t' read -r repo default <<<"$repo_info"
 
+# The git remote of the current checkout that points at the repo, if any.
+remote=""
+if git rev-parse --git-dir >/dev/null 2>&1; then
+  for r in $(git remote); do
+    url=$(git remote get-url "$r") url=${url%/} url=${url%.git}
+    [[ ${url,,} == *[:/]"${repo,,}" ]] && { remote=$r; break; }
+  done
+  # A renamed repo keeps working under its old name; GitHub resolves it.
+  if [[ -z $remote ]]; then
+    for r in $(git remote); do
+      url=$(git remote get-url "$r") url=${url%/} url=${url%.git}
+      [[ $url =~ [:/]([^/:]+/[^/:]+)$ ]] || continue
+      [[ $(gh api "repos/${BASH_REMATCH[1]}" -q .full_name 2>/dev/null) == "$repo" ]] \
+        && { remote=$r; break; }
+    done
+  fi
+fi
+
 # One call for all open PRs; the stack is walked locally from this.
-declare -A P_HEAD P_BASE P_DRAFT P_TITLE BY_HEAD
+declare -A P_HEAD P_BASE P_DRAFT P_TITLE BY_HEAD CONFLICTS
 list=$(gh pr list --state open --limit 1000 \
   --json number,headRefName,baseRefName,isDraft,isCrossRepository,title \
   -q '.[] | [.number, .headRefName, .baseRefName, .isDraft, .isCrossRepository, .title]
@@ -123,38 +164,177 @@ read -r -a counts <<<"$counts"
 
 behind() { gh api "repos/$repo/compare/$1...$2" -q .behind_by; }
 
-echo
-echo "${B}$repo${N} · $label · merge, bottom to top"
-echo
+# Fetch branches into the remote-tracking refs of $remote.
+fetch() {
+  local -A seen=()
+  local specs=() b
+  for b; do
+    [[ -n ${seen[$b]:-} ]] && continue
+    seen[$b]=1 specs+=("+refs/heads/$b:refs/remotes/$remote/$b")
+  done
+  git fetch -q "$remote" "${specs[@]}"
+}
+
 # Once one PR is updated, every PR above it gets new commits and needs updating too.
 first="" todo=0 i=-1
 for n in "${chain[@]}"; do
   b=${counts[++i]}
-  if [[ -n $first ]]; then status="" color=$C mark="●"
-  elif ((b > 0)); then first=$n status="  $b behind ${P_BASE[$n]}" color=$Y mark="●"
-  elif ((b < 0)); then die "cannot compare ${P_HEAD[$n]} with ${P_BASE[$n]}"
+  [[ -z $first ]] && ((b < 0)) && die "cannot compare ${P_HEAD[$n]} with ${P_BASE[$n]}"
+  [[ -z $first ]] && ((b > 0)) && first=$n
+  [[ -n $first ]] && ((++todo))
+done
+
+# Replay the updates locally to see which ones will conflict. Each merge
+# result becomes the base of the next PR, as it will after the real update;
+# the commits it writes are never referenced and get garbage-collected.
+conflict_note=""
+if [[ -n $first && -z $remote ]]; then
+  conflict_note="${D}conflicts not checked: not in a checkout of $repo${N}"
+elif [[ -n $first ]]; then
+  branches=("${P_BASE[$first]}")
+  for n in "${chain[@]}"; do branches+=("${P_HEAD[$n]}"); done
+  if ! fetch "${branches[@]}"; then
+    conflict_note="${Y}conflicts not checked: cannot fetch from $remote${N}"
+  else
+    sim="" started=false
+    for n in "${chain[@]}"; do
+      [[ $n == "$first" ]] && started=true
+      $started || continue
+      base_sha=${sim:-$(git rev-parse "$remote/${P_BASE[$n]}")}
+      head_sha=$(git rev-parse "$remote/${P_HEAD[$n]}")
+      rc=0
+      out=$(git merge-tree --write-tree --name-only --no-messages "$head_sha" "$base_sha") \
+        || rc=$?
+      if ((rc > 1)); then
+        conflict_note="${Y}conflicts not checked above #$n: git merge-tree failed${N}"
+        break
+      fi
+      ((rc == 1)) && CONFLICTS[$n]=$(tail -n +2 <<<"$out" | sed '/^$/d' | sort -u)
+      sim=$(git commit-tree "${out%%$'\n'*}" -p "$head_sha" -p "$base_sha" -m update)
+    done
+  fi
+fi
+
+echo
+echo "${B}$repo${N} · $label · merge, bottom to top"
+echo
+started=false i=-1
+for n in "${chain[@]}"; do
+  b=${counts[++i]}
+  [[ $n == "$first" ]] && started=true
+  if [[ $n == "$first" ]]; then status="  $b behind ${P_BASE[$n]}" color=$Y mark="●"
+  elif $started; then status="" color=$C mark="●"
   else status="" color=$G mark="○"
   fi
-  [[ -n $first ]] && ((++todo))
   head=${P_HEAD[$n]} title=${P_TITLE[$n]}
   # Titles usually repeat the ticket key that is already in the branch name.
   [[ $title =~ ^([A-Z]+-[0-9]+)[[:space:]:]+(.*)$ && $head == "${BASH_REMATCH[1]}"* ]] \
     && title=${BASH_REMATCH[2]}
   [[ ${P_DRAFT[$n]} == true ]] && title+=" ${D}(draft)${N}"
   echo "${color}${mark}${N} ${B}#$n${N}  $title${color}$status${N}"
+  if [[ -n ${CONFLICTS[$n]:-} ]]; then
+    while read -r f; do echo "    ${R}✗${N} $f"; done <<<"${CONFLICTS[$n]}"
+  fi
 done
 echo
+[[ -n $conflict_note ]] && { echo "$conflict_note"; echo; }
 
 if ((todo == 0)); then
   echo "${G}Nothing to update.${N}"
   exit 0
 fi
 if ! $yes; then
-  printf "Update %s PR%s, starting at #%s? [y/N] " "$todo" "$( ((todo > 1)) && echo s)" "$first"
-  { exec 3</dev/tty; } 2>/dev/null || { echo; die "no terminal to confirm on, pass -y"; }
-  read -r ans <&3 || ans=""
-  [[ $ans =~ ^[Yy]([Ee][Ss])?$ ]] || { echo "Aborted."; exit 1; }
+  ask "$(printf "Update %s PR%s, starting at #%s? [y/N] " \
+    "$todo" "$( ((todo > 1)) && echo s)" "$first")" "pass -y"
+  said_yes || { echo "Aborted."; exit 1; }
 fi
+
+WT="" WT_TMP=""
+remove_worktree() {
+  [[ -n $WT ]] || return 0
+  git worktree remove --force "$WT" >/dev/null 2>&1 || true
+  rm -rf "$WT_TMP"
+  WT="" WT_TMP=""
+}
+trap remove_worktree EXIT
+trap 'exit 130' INT TERM HUP
+
+unmerged() { git -C "$WT" diff --name-only --diff-filter=U; }
+
+# Commit the resolved merge in $WT. Returns 1, after saying why, if it is not done.
+commit_merge() {
+  local base=$1 msg=$2 markers
+  if [[ -n $(unmerged) ]]; then
+    echo "    ${Y}files left to resolve${N}"; return 1
+  fi
+  if ! git -C "$WT" diff --quiet; then
+    echo "    ${Y}unstaged changes: git add or discard them${N}"; return 1
+  fi
+  markers=$(git -C "$WT" diff --cached --check | grep 'leftover conflict marker' || true)
+  if [[ -n $markers ]]; then
+    echo "    ${Y}conflict markers left:${N}"; sed 's/^/      /' <<<"$markers"; return 1
+  fi
+  if git -C "$WT" rev-parse -q --verify MERGE_HEAD >/dev/null; then
+    git -C "$WT" commit -q --cleanup=verbatim -m "$msg" </dev/tty \
+      || { echo "    ${Y}commit failed${N}"; return 1; }
+  fi
+  if ! git -C "$WT" merge-base --is-ancestor "$remote/$base" HEAD; then
+    echo "    ${Y}HEAD does not contain $base: git merge $remote/$base in the shell${N}"
+    return 1
+  fi
+}
+
+# Merge the base into the PR branch in a temporary worktree, let the user
+# resolve the conflicts, then push the merge to the PR branch.
+resolve_locally() {
+  local n=$1 head=$2 base=$3 f kept msg
+  msg="Merge branch '$base' into $head"
+  fetch "$base" "$head" || die "#$n: cannot fetch $base and $head from $remote"
+  WT_TMP=$(mktemp -d "${TMPDIR:-/tmp}/gh-update-stack.XXXXXX")
+  WT=$WT_TMP/pr-$n
+  git worktree add -q --detach "$WT" "$remote/$head" || die "#$n: cannot create a worktree"
+  echo "    merging $base into $head in ${B}$WT${N}"
+  if ! git -C "$WT" merge -q --no-edit -m "$msg" "$remote/$base" \
+      >/dev/null 2>&1; then
+    [[ -n $(unmerged) ]] || die "#$n: git merge of $base failed in $WT"
+    # Same message as git's own conflicted merge, with the "# Conflicts:" list kept.
+    msg+=$'\n\n# Conflicts:'$'\n'$(unmerged | sed $'s/^/#\t/')
+    while :; do
+      if [[ -n $(unmerged) ]]; then
+        echo "    ${R}conflicts:${N}"
+        while read -r f; do echo "      $f"; done < <(unmerged)
+      fi
+      ask "    [m]ergetool  [s]hell  [c]ontinue  [a]bort: "
+      case ${REPLY,,} in
+        m|mergetool) git -C "$WT" mergetool </dev/tty || true ;;
+        s|shell)
+          echo "    ${D}resolve, git add, then exit to come back${N}"
+          (cd "$WT" && exec "${SHELL:-bash}") </dev/tty || true ;;
+        c|continue) commit_merge "$base" "$msg" && break ;;
+        a|abort) echo "Aborted."; exit 1 ;;
+      esac
+    done
+  fi
+  git --no-pager -C "$WT" log -1 --format="    %h %s"
+  if ! $yes; then
+    ask "    Push to $head? [y/N] "
+    said_yes || { echo "Aborted."; exit 1; }
+  fi
+  if ! git -C "$WT" push -q "$remote" "HEAD:refs/heads/$head"; then
+    kept=$WT WT=""
+    die "#$n: push to $head rejected; the merge is kept in $kept"
+  fi
+  remove_worktree
+}
+
+# The server-side update can land after the CLI returns; the next PR needs it.
+wait_synced() {
+  for _ in $(seq 60); do
+    [[ $(behind "$1" "$2") == 0 ]] && return 0
+    sleep 3
+  done
+  return 1
+}
 
 started=false
 for n in "${chain[@]}"; do
@@ -162,15 +342,16 @@ for n in "${chain[@]}"; do
   $started || continue
   head=${P_HEAD[$n]} base=${P_BASE[$n]}
   printf "  ${B}#%-6s${N}  merge from %s … " "$n" "$base"
-  out=$(gh pr update-branch "$n" 2>&1) \
-    || { echo "${R}failed${N}"; die "#$n: $out (conflict? fix it and rerun)"; }
-  # The server-side update can land after the CLI returns; the next PR needs it.
-  for _ in $(seq 60); do
-    [[ $(behind "$base" "$head") == 0 ]] && { echo "${G}done${N}"; continue 2; }
-    sleep 3
-  done
-  echo "${R}timeout${N}"
-  die "#$n still behind $base after 3 minutes"
+  if ! out=$(gh pr update-branch "$n" 2>&1); then
+    echo "${R}failed${N}"
+    has_tty || die "#$n: $out (conflict? fix it and rerun)"
+    [[ -n $remote ]] || die "#$n: $out (run inside a checkout of $repo to resolve it here)"
+    echo "    ${D}$out${N}"
+    resolve_locally "$n" "$head" "$base"
+    printf "  ${B}#%-6s${N}  pushed, waiting … " "$n"
+  fi
+  wait_synced "$base" "$head" || { echo "${R}timeout${N}"; die "#$n still behind $base after 3 minutes"; }
+  echo "${G}done${N}"
 done
 echo
 echo "${G}Done.${N}"
